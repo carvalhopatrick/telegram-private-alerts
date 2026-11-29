@@ -708,21 +708,18 @@ async def on_new_message(event: events.NewMessage.Event) -> None:
         )
 
     ok, matched = matches_filters(text, chat_id=event.chat_id, chat_usernames=chat_usernames)
-    urls = extract_urls(event)
     snippet = text.strip().replace("\n", " ")
-    if len(snippet) > 350:
-        snippet = snippet[:347] + "..."
-    links_block = "\n".join(f"- {u}" for u in urls) if urls else "- (no direct URL found)"
+    if len(snippet) > 3000:
+        snippet = snippet[:3000] + "..."
     source_line = f"{chat_title} ({msg_link})" if msg_link else chat_title
 
     if ok:
         price = extract_primary_price(text)
         price_str = f" {format_price(price)}" if price is not None else ""
         alert_msg = (
-            f"**PM**: {', '.join(matched)}{price_str}\n\n"
-            f"**SOURCE:**\n {source_line}\n\n"
-            f"**TEXT:**\n {snippet}\n\n"
-            f"**LINKS:**\n{links_block}"
+            f"**PM:** {', '.join(matched)}{price_str}\n\n"
+            f"**SOURCE:**\n{source_line}\n\n"
+            f"**TEXT:**\n{snippet}\n\n"
         )
     elif (in_hist_scope or is_test_chat) and HISTORICAL_ALARM.get("enabled"):
         non_test_sources = [c for c in SOURCE_CHATS if find_chat_entry(TEST_CHATS, c) is None]
