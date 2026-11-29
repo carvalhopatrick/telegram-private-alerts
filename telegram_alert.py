@@ -488,9 +488,10 @@ def handle_search_command(arg: str) -> str:
     for idx, deal in enumerate(top_deals, start=1):
         dt = datetime.fromtimestamp(deal.msg_date, tz=timezone.utc).strftime("%Y-%m-%d")
         title_short = deal.title if len(deal.title) <= 85 else deal.title[:82] + "..."
-        link_part = f" ([link]({deal.msg_link}))" if deal.msg_link else ""
+        chat_label = deal.chat_key or str(deal.chat_id)
+        link_part = f" ([{chat_label}]({deal.msg_link}))" if deal.msg_link else f" ({chat_label})"
         lines.append(f"{idx}. `{format_price(deal.price)}` ({dt}) — {title_short}{link_part}")
-    return "\n".join(lines)
+    return "\n\n".join(lines)
 
 
 def handle_hist_command(arg: str, sender_username: str | None) -> tuple[str, bool]:
