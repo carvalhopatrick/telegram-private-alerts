@@ -55,6 +55,7 @@ DEFAULT_HISTORICAL_CONFIG = {
     "drop_percent": 15.0,
     "chats": [],
     "lookback_days": 60,
+    "db_retention_days": 180,
     "min_samples": 2,
 }
 
@@ -271,8 +272,17 @@ class HistoryStore:
         ).fetchone()
         return int(row[0]) if row and row[0] is not None else 0
 
-    def prune_old(self, lookback_days: int) -> int:
-        cutoff = int(time.time()) - (lookback_days + 7) * 86400
+    def get_oldest_msg(self, chat_id: int) -> tuple[int, int]:
+        row = self._conn.execute(
+            "SELECT msg_id, msg_date FROM messages WHERE chat_id = ? ORDER BY msg_id ASC LIMIT 1",
+            (chat_id,),
+        ).fetchone()
+        if row and row[0] is not None and row[1] is not None:
+            return int(row[0]), int(row[1])
+        return 0, 0
+
+    def prune_old(self, retention_days: int) -> int:
+        cutoff = int(time.time()) - (retention_days + 7) * 86400
         cur = self._conn.execute("DELETE FROM messages WHERE msg_date < ?", (cutoff,))
         self._conn.commit()
         return cur.rowcount
@@ -377,6 +387,121 @@ class HistoryStore:
                 )
         return matches
 
+    def search_deals(
+        self,
+        query: str,
+        allowed_chats: list[str | int],
+        days: int,
+        excludes: list[str] | None = None,
+        min_price: float | None = None,
+        max_price: float | None = None,
+        top: int = 3,
+        now_ts: int | None = None,
+    ) -> tuple[list[HistoricalDeal], int, float | None]:
+        """Search cached deals by product query. Returns (top_distinct_deals, total_matches, median_price)."""
+        stripped_q = query.strip().replace("“", '"').replace("”", '"')
+        if not stripped_q:
+            return [], 0, None
+
+        is_exact = len(stripped_q) >= 2 and stripped_q[0] == '"' and stripped_q[-1] == '"'
+        if is_exact:
+            exact_phrase = normalize_for_matching(stripped_q[1:-1])
+            if not exact_phrase:
+                return [], 0, None
+            exact_re = re.compile(rf"(?<!\w){re.escape(exact_phrase)}")
+            query_tokens: list[str] = []
+        else:
+            exact_re = None
+            query_tokens = normalize_for_matching(stripped_q).split()
+            if not query_tokens:
+                return [], 0, None
+
+        norm_excludes = [normalize_for_matching(e) for e in (excludes or []) if normalize_for_matching(e)]
+
+        now = now_ts if now_ts is not None else int(time.time())
+        min_ts = now - days * 86400
+
+        sql = (
+            "SELECT chat_key, chat_id, msg_id, msg_date, title, tokens, price, msg_link "
+            "FROM messages WHERE msg_date >= ?"
+        )
+        params: list = [min_ts]
+
+        if min_price is not None:
+            sql += " AND price >= ?"
+            params.append(min_price)
+        if max_price is not None:
+            sql += " AND price <= ?"
+            params.append(max_price)
+
+        if allowed_chats:
+            id_filters = [c for c in allowed_chats if isinstance(c, int)]
+            str_filters = [c.lstrip("@").lower() for c in allowed_chats if isinstance(c, str)]
+            clauses = []
+            if id_filters:
+                clauses.append(f"chat_id IN ({','.join('?' for _ in id_filters)})")
+                params.extend(id_filters)
+            if str_filters:
+                clauses.append(f"chat_key IN ({','.join('?' for _ in str_filters)})")
+                params.extend(str_filters)
+            if clauses:
+                sql += " AND (" + " OR ".join(clauses) + ")"
+
+        sql += " ORDER BY price ASC, msg_date DESC"
+        rows = self._conn.execute(sql, params).fetchall()
+
+        all_matches: list[HistoricalDeal] = []
+        for chat_key, chat_id, msg_id, msg_date, title, tokens_json, price, msg_link in rows:
+            norm_title = normalize_for_matching(title)
+            if exact_re is not None:
+                if not exact_re.search(norm_title):
+                    continue
+            else:
+                if not all(tok in norm_title for tok in query_tokens):
+                    continue
+            if any(bad in norm_title for bad in norm_excludes):
+                continue
+            try:
+                hist_tokens = json.loads(tokens_json)
+            except json.JSONDecodeError:
+                hist_tokens = []
+            all_matches.append(
+                HistoricalDeal(
+                    chat_key=chat_key,
+                    chat_id=chat_id,
+                    msg_id=msg_id,
+                    msg_date=msg_date,
+                    title=title,
+                    tokens=hist_tokens,
+                    price=price,
+                    msg_link=msg_link,
+                )
+            )
+
+        total = len(all_matches)
+        if total == 0:
+            return [], 0, None
+
+        prices_sorted = [d.price for d in all_matches]
+        mid = total // 2
+        median_price = (
+            prices_sorted[mid]
+            if total % 2 == 1
+            else (prices_sorted[mid - 1] + prices_sorted[mid]) / 2.0
+        )
+
+        # Deduplicate cross-posted deals (same price within 24h) for top:N
+        top_deals: list[HistoricalDeal] = []
+        limit = max(1, min(top, 20))
+        for deal in all_matches:
+            if any(deal.price == kept.price and abs(deal.msg_date - kept.msg_date) < 86400 for kept in top_deals):
+                continue
+            top_deals.append(deal)
+            if len(top_deals) >= limit:
+                break
+
+        return top_deals, total, median_price
+
 
 class HistoricalAlarmEngine:
     def __init__(self, store: HistoryStore) -> None:
@@ -473,12 +598,36 @@ async def sync_history(
     client: TelegramClient,
     store: HistoryStore,
     chats: list[str | int],
-    lookback_days: int = 60,
+    retention_days: int = 180,
 ) -> tuple[int, int]:
-    """Backfill messages from the last `lookback_days` into SQLite. Returns (indexed_count, chats_synced)."""
-    cutoff = datetime.now(timezone.utc) - timedelta(days=lookback_days)
+    """Backfill messages from the last `retention_days` into SQLite (forward & backward). Returns (indexed_count, chats_synced)."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+    cutoff_ts = int(cutoff.timestamp())
     indexed = 0
     chats_synced = 0
+
+    async def _ingest_stream(entity, chat_id: int, chat_key: str, **iter_kwargs) -> int:
+        count = 0
+        async for msg in client.iter_messages(entity, **iter_kwargs):
+            if not msg.date:
+                continue
+            msg_date = msg.date if msg.date.tzinfo else msg.date.replace(tzinfo=timezone.utc)
+            if msg_date < cutoff:
+                break
+            text = msg.raw_text or ""
+            if not text:
+                continue
+            link = _build_msg_link(entity, chat_id, msg.id)
+            if store.record_message(
+                chat_key=chat_key,
+                chat_id=chat_id,
+                msg_id=msg.id,
+                msg_date=int(msg_date.timestamp()),
+                raw_text=text,
+                msg_link=link,
+            ):
+                count += 1
+        return count
 
     for chat_ref in chats:
         try:
@@ -490,29 +639,17 @@ async def sync_history(
         chat_id = await client.get_peer_id(entity)
         username = getattr(entity, "username", None)
         chat_key = (username or str(chat_ref)).lstrip("@").lower()
-        min_id = store.get_latest_msg_id(chat_id)
+        latest_id = store.get_latest_msg_id(chat_id)
+        oldest_id, oldest_ts = store.get_oldest_msg(chat_id)
         chats_synced += 1
 
         try:
-            async for msg in client.iter_messages(entity, min_id=min_id):
-                if not msg.date:
-                    continue
-                msg_date = msg.date if msg.date.tzinfo else msg.date.replace(tzinfo=timezone.utc)
-                if msg_date < cutoff:
-                    break
-                text = msg.raw_text or ""
-                if not text:
-                    continue
-                link = _build_msg_link(entity, chat_id, msg.id)
-                if store.record_message(
-                    chat_key=chat_key,
-                    chat_id=chat_id,
-                    msg_id=msg.id,
-                    msg_date=int(msg_date.timestamp()),
-                    raw_text=text,
-                    msg_link=link,
-                ):
-                    indexed += 1
+            # 1. Forward sync (new messages since latest_id)
+            indexed += await _ingest_stream(entity, chat_id, chat_key, min_id=latest_id)
+
+            # 2. Backward backfill if db_retention_days was extended beyond oldest cached message
+            if oldest_id > 0 and oldest_ts > cutoff_ts + 86400:
+                indexed += await _ingest_stream(entity, chat_id, chat_key, max_id=oldest_id)
         except FloodWaitError as fw:
             print(f"[historical_alarm] FloodWait ({fw.seconds}s) while syncing {chat_ref}; sleeping...")
             await asyncio.sleep(fw.seconds + 1)
@@ -521,5 +658,5 @@ async def sync_history(
 
         await asyncio.sleep(0.5)
 
-    store.prune_old(lookback_days)
+    store.prune_old(retention_days)
     return indexed, chats_synced

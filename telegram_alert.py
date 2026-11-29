@@ -362,8 +362,16 @@ HELP_TEXT = (
     "- `/hist min <price>` — Set minimum price for Historical Alarm\n"
     "- `/hist percent <pct>` — Set % below historical low to trigger alarm\n"
     "- `/hist add_chat <chat ID>` | `/hist remove_chat <chat ID>` — Manage searched chats\n"
-    "- `/hist sync` — Sync 60-day history cache (admin only)"
+    "- `/hist retention <days>` — Set local DB retention timeframe in days\n"
+    "- `/hist sync` — Sync history cache (admin only)\n"
+    "- `/search <product> [-<excl>...] [min:<price>] [max:<price>] [days:<N>] [top:<N>]` — Search historical lows"
 )
+
+
+def get_db_retention_days() -> int:
+    lookback = int(HISTORICAL_ALARM.get("lookback_days", 60))
+    retention = int(HISTORICAL_ALARM.get("db_retention_days", DEFAULT_HISTORICAL_CONFIG["db_retention_days"]))
+    return max(lookback, retention)
 
 
 def format_historical_status() -> str:
@@ -383,10 +391,93 @@ def format_historical_status() -> str:
         f"**Historical Alarm:** `{status}`\n"
         f"- Min price: `{format_price(float(cfg.get('min_price', 500.0)))}`\n"
         f"- Drop threshold: `{cfg.get('drop_percent', 15.0)}%` below lowest\n"
-        f"- Lookback: `{cfg.get('lookback_days', 60)}` days (min samples: `{cfg.get('min_samples', 2)}`)\n"
+        f"- Alarm lookback: `{cfg.get('lookback_days', 60)}` days (min samples: `{cfg.get('min_samples', 2)}`)\n"
+        f"- DB retention: `{get_db_retention_days()}` days\n"
         f"- Search chats: {chats_str}\n"
         f"- Cache: `{stats['count']}` deals across `{stats['chats']}` chats ({range_str})"
     )
+
+
+def handle_search_command(arg: str) -> str:
+    if not arg:
+        return "Usage: `/search <product> [-<excl>...] [min:<price>] [max:<price>] [days:<N>] [top:<N>]`"
+
+    min_price: float | None = None
+    max_price: float | None = None
+    days: int | None = None
+    top = 3
+    remaining_tokens: list[str] = []
+
+    for token in arg.split():
+        lower = token.lower()
+        if lower.startswith("min:"):
+            val = parse_price_arg(token[4:])
+            if val is None:
+                return f"Invalid min price `{token}`."
+            min_price = val
+        elif lower.startswith("max:"):
+            val = parse_price_arg(token[4:])
+            if val is None:
+                return f"Invalid max price `{token}`."
+            max_price = val
+        elif lower.startswith("days:"):
+            try:
+                days = int(token[5:])
+            except ValueError:
+                days = 0
+            if days < 1:
+                return f"Invalid days filter `{token}` (must be >= 1)."
+        elif lower.startswith("top:"):
+            try:
+                top = int(token[4:])
+            except ValueError:
+                top = 0
+            if top < 1:
+                return f"Invalid top filter `{token}` (must be >= 1)."
+            top = min(top, 20)
+        else:
+            remaining_tokens.append(token)
+
+    if min_price is not None and max_price is not None and min_price > max_price:
+        return "Min price cannot be greater than max price."
+
+    remaining = " ".join(remaining_tokens).strip()
+    if not remaining or remaining.startswith("-"):
+        return "Usage: `/search <product> [-<excl>...] [min:<price>] [max:<price>] [days:<N>] [top:<N>]`"
+
+    segments = re.split(r"\s+-", remaining)
+    query = normalize_text(segments[0]).replace("“", '"').replace("”", '"')
+    excludes = [normalize_text(s) for s in segments[1:] if normalize_text(s)]
+    if not query:
+        return "Usage: `/search <product> [-<excl>...] [min:<price>] [max:<price>] [days:<N>] [top:<N>]`"
+
+    search_days = days if days is not None else get_db_retention_days()
+    raw_chats = HISTORICAL_ALARM.get("chats") or SOURCE_CHATS
+    allowed_chats = [c for c in raw_chats if find_chat_entry(TEST_CHATS, c) is None]
+
+    top_deals, total, median_price = get_history_store().search_deals(
+        query=query,
+        allowed_chats=allowed_chats,
+        days=search_days,
+        excludes=excludes,
+        min_price=min_price,
+        max_price=max_price,
+        top=top,
+    )
+    if total == 0:
+        return f"No cached deals found for `{query}` in the last `{search_days}` days."
+
+    lines = [
+        f"**SEARCH:** `{query}` (last `{search_days}` days)",
+        f"Matches: `{total}` | Lowest: `{format_price(top_deals[0].price)}` | Median: `{format_price(median_price or 0.0)}`",
+        "",
+    ]
+    for idx, deal in enumerate(top_deals, start=1):
+        dt = datetime.fromtimestamp(deal.msg_date, tz=timezone.utc).strftime("%Y-%m-%d")
+        title_short = deal.title if len(deal.title) <= 85 else deal.title[:82] + "..."
+        link_part = f" ([link]({deal.msg_link}))" if deal.msg_link else ""
+        lines.append(f"{idx}. `{format_price(deal.price)}` ({dt}) — {title_short}{link_part}")
+    return "\n".join(lines)
 
 
 def handle_hist_command(arg: str, sender_username: str | None) -> tuple[str, bool]:
@@ -454,6 +545,17 @@ def handle_hist_command(arg: str, sender_username: str | None) -> tuple[str, boo
         save_config()
         return f"Removed `{existing}` from Historical Alarm search chats.", False
 
+    if sub == "retention":
+        try:
+            days = int(val)
+        except ValueError:
+            days = 0
+        if days < 1:
+            return "Usage: `/hist retention <days>` (e.g. `/hist retention 180`)", False
+        HISTORICAL_ALARM["db_retention_days"] = days
+        save_config()
+        return f"Local DB retention set to `{days}` days. Run `/hist sync` to backfill older messages.", False
+
     if sub == "sync":
         if not ADMIN_USERNAME:
             return "Permission denied: `admin_username` is not configured in `config.jsonc`.", False
@@ -464,7 +566,7 @@ def handle_hist_command(arg: str, sender_username: str | None) -> tuple[str, boo
         return "Starting historical history sync in the background...", True
 
     return (
-        "Usage: `/hist [status | on | off | min <price> | percent <pct> | add_chat <id> | remove_chat <id> | sync]`",
+        "Usage: `/hist [status | on | off | min <price> | percent <pct> | retention <days> | add_chat <id> | remove_chat <id> | sync]`",
         False,
     )
 
@@ -556,6 +658,9 @@ def handle_command(raw_text: str, sender_username: str | None = None) -> tuple[s
     if cmd == "/hist":
         reply, sync_requested = handle_hist_command(arg, sender_username)
         return reply, False, sync_requested
+
+    if cmd == "/search":
+        return handle_search_command(arg), False, False
 
     if cmd == "/add":
         if not arg:
@@ -665,14 +770,14 @@ async def run_background_sync(notify: bool = False) -> None:
     async with _sync_lock:
         raw_chats = HISTORICAL_ALARM.get("chats") or SOURCE_CHATS
         chats = [c for c in raw_chats if find_chat_entry(TEST_CHATS, c) is None]
-        lookback_days = int(HISTORICAL_ALARM.get("lookback_days", 60))
+        retention_days = get_db_retention_days()
         store = get_history_store()
         if TEST_CHATS:
             store.delete_chats(TEST_CHATS)
-        indexed, synced_chats = await sync_history(client, store, chats, lookback_days)
+        indexed, synced_chats = await sync_history(client, store, chats, retention_days)
         summary = (
             f"Historical sync complete: indexed `{indexed}` new deals "
-            f"across `{synced_chats}` chats (last `{lookback_days}` days)."
+            f"across `{synced_chats}` chats (last `{retention_days}` days)."
         )
         print(f"[historical_alarm] {summary}")
         if notify and ALERT_CHAT_ID:

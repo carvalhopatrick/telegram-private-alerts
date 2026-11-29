@@ -59,5 +59,7 @@ Send these commands in your configured `alert_chat_id`:
 | `/hist percent <pct>` | Set % below historical lowest price to trigger alarm |
 | `/hist add_chat <chat ID>` | Add a chat to Historical Alarm search scope |
 | `/hist remove_chat <chat ID>` | Remove a chat from Historical Alarm search scope |
-| `/hist sync` | Sync 60-day history cache (restricted to `admin_username`) |
+| `/hist retention <days>` | Set local DB retention timeframe in days (independent of alarm lookback) |
+| `/hist sync` | Sync history cache (restricted to `admin_username`) |
+| `/search <product> [-<excl>...] [min:<p>] [max:<p>] [days:<N>] [top:<N>]` | Search local history DB for top `N` (default `3`) historical lows |
 | `/help` | Show available commands |
