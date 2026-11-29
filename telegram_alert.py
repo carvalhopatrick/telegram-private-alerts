@@ -59,6 +59,7 @@ HISTORY_DB_PATH = Path(__file__).with_name("history_cache.db")
 _history_store: HistoryStore | None = None
 _history_engine: HistoricalAlarmEngine | None = None
 _sync_lock = asyncio.Lock()
+_sync_progress: dict = {"active": False}
 
 URL_PATTERN = re.compile(r"https?://[^\s<>\"')\]]+", re.IGNORECASE)
 PRICE_PATTERN = re.compile(r"r\$\s*(\d{1,3}(?:\.\d{3})+|\d+)(?:,(\d{1,2}))?", re.IGNORECASE)
@@ -387,6 +388,17 @@ def format_historical_status() -> str:
     else:
         range_str = "empty"
 
+    if _sync_progress.get("active"):
+        chat_lbl = _sync_progress.get("chat") or "..."
+        idx = _sync_progress.get("chat_index", 0)
+        tot = _sync_progress.get("total_chats", 0)
+        phase = _sync_progress.get("phase", "")
+        new_deals = _sync_progress.get("indexed", 0)
+        reached = _sync_progress.get("reached_date") or "..."
+        sync_line = f"- Sync: `RUNNING` ({idx}/{tot} `{chat_lbl}`, {phase}, `+{new_deals}` deals, reached `{reached}`)"
+    else:
+        sync_line = "- Sync: `Idle`"
+
     return (
         f"**Historical Alarm:** `{status}`\n"
         f"- Min price: `{format_price(float(cfg.get('min_price', 500.0)))}`\n"
@@ -394,7 +406,8 @@ def format_historical_status() -> str:
         f"- Alarm lookback: `{cfg.get('lookback_days', 60)}` days (min samples: `{cfg.get('min_samples', 2)}`)\n"
         f"- DB retention: `{get_db_retention_days()}` days\n"
         f"- Search chats: {chats_str}\n"
-        f"- Cache: `{stats['count']}` deals across `{stats['chats']}` chats ({range_str})"
+        f"- Cache: `{stats['count']}` deals across `{stats['chats']}` chats ({range_str})\n"
+        f"{sync_line}"
     )
 
 
@@ -774,12 +787,12 @@ async def run_background_sync(notify: bool = False) -> None:
         store = get_history_store()
         if TEST_CHATS:
             store.delete_chats(TEST_CHATS)
-        indexed, synced_chats = await sync_history(client, store, chats, retention_days)
+        indexed, synced_chats = await sync_history(client, store, chats, retention_days, progress=_sync_progress)
         summary = (
             f"Historical sync complete: indexed `{indexed}` new deals "
             f"across `{synced_chats}` chats (last `{retention_days}` days)."
         )
-        print(f"[historical_alarm] {summary}")
+        print(f"[historical_alarm] {summary}", flush=True)
         if notify and ALERT_CHAT_ID:
             sender = bot_client or client
             await sender.send_message(ALERT_CHAT_ID, summary, link_preview=False)

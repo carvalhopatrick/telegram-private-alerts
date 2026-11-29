@@ -599,64 +599,121 @@ async def sync_history(
     store: HistoryStore,
     chats: list[str | int],
     retention_days: int = 180,
+    progress: dict | None = None,
 ) -> tuple[int, int]:
     """Backfill messages from the last `retention_days` into SQLite (forward & backward). Returns (indexed_count, chats_synced)."""
     cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
     cutoff_ts = int(cutoff.timestamp())
     indexed = 0
     chats_synced = 0
+    total_chats = len(chats)
 
-    async def _ingest_stream(entity, chat_id: int, chat_key: str, **iter_kwargs) -> int:
+    def _update_progress(**kwargs) -> None:
+        if progress is not None:
+            progress.update(kwargs)
+
+    print(
+        f"[historical_alarm] Starting sync for {total_chats} chat(s) "
+        f"(last {retention_days} days, cutoff {cutoff.strftime('%Y-%m-%d')})...",
+        flush=True,
+    )
+    _update_progress(
+        active=True,
+        chat="",
+        chat_index=0,
+        total_chats=total_chats,
+        phase="starting",
+        scanned=0,
+        indexed=0,
+        reached_date="",
+    )
+
+    async def _ingest_stream(entity, chat_id: int, chat_key: str, phase: str, **iter_kwargs) -> int:
         count = 0
+        scanned = 0
+        last_date_str = ""
+        _update_progress(phase=phase, reached_date="")
         async for msg in client.iter_messages(entity, **iter_kwargs):
             if not msg.date:
                 continue
             msg_date = msg.date if msg.date.tzinfo else msg.date.replace(tzinfo=timezone.utc)
             if msg_date < cutoff:
                 break
+            scanned += 1
+            last_date_str = msg_date.strftime("%Y-%m-%d")
             text = msg.raw_text or ""
-            if not text:
-                continue
-            link = _build_msg_link(entity, chat_id, msg.id)
-            if store.record_message(
-                chat_key=chat_key,
-                chat_id=chat_id,
-                msg_id=msg.id,
-                msg_date=int(msg_date.timestamp()),
-                raw_text=text,
-                msg_link=link,
-            ):
-                count += 1
+            if text:
+                link = _build_msg_link(entity, chat_id, msg.id)
+                if store.record_message(
+                    chat_key=chat_key,
+                    chat_id=chat_id,
+                    msg_id=msg.id,
+                    msg_date=int(msg_date.timestamp()),
+                    raw_text=text,
+                    msg_link=link,
+                ):
+                    count += 1
+            if scanned % 500 == 0:
+                _update_progress(scanned=scanned, indexed=indexed + count, reached_date=last_date_str)
+                print(
+                    f"[historical_alarm] [{chat_key}] {phase}: scanned {scanned} msgs, "
+                    f"+{count} deals (reached {last_date_str})",
+                    flush=True,
+                )
+        _update_progress(scanned=scanned, indexed=indexed + count, reached_date=last_date_str)
+        print(
+            f"[historical_alarm] [{chat_key}] {phase} done: scanned {scanned} msgs, +{count} deals"
+            + (f" (reached {last_date_str})" if last_date_str else ""),
+            flush=True,
+        )
         return count
 
-    for chat_ref in chats:
-        try:
-            entity = await client.get_entity(chat_ref)
-        except Exception as exc:
-            print(f"[historical_alarm] Could not resolve chat {chat_ref}: {exc}")
-            continue
+    try:
+        for idx, chat_ref in enumerate(chats, start=1):
+            try:
+                entity = await client.get_entity(chat_ref)
+            except Exception as exc:
+                print(f"[historical_alarm] Could not resolve chat {chat_ref}: {exc}", flush=True)
+                continue
 
-        chat_id = await client.get_peer_id(entity)
-        username = getattr(entity, "username", None)
-        chat_key = (username or str(chat_ref)).lstrip("@").lower()
-        latest_id = store.get_latest_msg_id(chat_id)
-        oldest_id, oldest_ts = store.get_oldest_msg(chat_id)
-        chats_synced += 1
+            chat_id = await client.get_peer_id(entity)
+            username = getattr(entity, "username", None)
+            chat_key = (username or str(chat_ref)).lstrip("@").lower()
+            latest_id = store.get_latest_msg_id(chat_id)
+            oldest_id, oldest_ts = store.get_oldest_msg(chat_id)
+            chats_synced += 1
+            _update_progress(chat=chat_key, chat_index=idx, scanned=0, indexed=indexed)
 
-        try:
-            # 1. Forward sync (new messages since latest_id)
-            indexed += await _ingest_stream(entity, chat_id, chat_key, min_id=latest_id)
+            print(
+                f"[historical_alarm] ({idx}/{total_chats}) Syncing {chat_key} "
+                f"(latest_id={latest_id}, oldest_id={oldest_id})...",
+                flush=True,
+            )
 
-            # 2. Backward backfill if db_retention_days was extended beyond oldest cached message
-            if oldest_id > 0 and oldest_ts > cutoff_ts + 86400:
-                indexed += await _ingest_stream(entity, chat_id, chat_key, max_id=oldest_id)
-        except FloodWaitError as fw:
-            print(f"[historical_alarm] FloodWait ({fw.seconds}s) while syncing {chat_ref}; sleeping...")
-            await asyncio.sleep(fw.seconds + 1)
-        except Exception as exc:
-            print(f"[historical_alarm] Error syncing {chat_ref}: {exc}")
+            try:
+                # 1. Forward sync (new messages since latest_id)
+                indexed += await _ingest_stream(entity, chat_id, chat_key, "forward", min_id=latest_id)
 
-        await asyncio.sleep(0.5)
+                # 2. Backward backfill if db_retention_days was extended beyond oldest cached message
+                if oldest_id > 0 and oldest_ts > cutoff_ts + 86400:
+                    oldest_str = datetime.fromtimestamp(oldest_ts, tz=timezone.utc).strftime("%Y-%m-%d")
+                    print(
+                        f"[historical_alarm] [{chat_key}] Backfilling older than {oldest_str} "
+                        f"down to {cutoff.strftime('%Y-%m-%d')}...",
+                        flush=True,
+                    )
+                    indexed += await _ingest_stream(entity, chat_id, chat_key, "backward", max_id=oldest_id)
+            except FloodWaitError as fw:
+                print(f"[historical_alarm] FloodWait ({fw.seconds}s) while syncing {chat_ref}; sleeping...", flush=True)
+                await asyncio.sleep(fw.seconds + 1)
+            except Exception as exc:
+                print(f"[historical_alarm] Error syncing {chat_ref}: {exc}", flush=True)
 
-    store.prune_old(retention_days)
-    return indexed, chats_synced
+            await asyncio.sleep(0.5)
+
+        pruned = store.prune_old(retention_days)
+        if pruned:
+            print(f"[historical_alarm] Pruned {pruned} old deal(s) beyond {retention_days} days.", flush=True)
+        return indexed, chats_synced
+    finally:
+        _update_progress(active=False, phase="idle")
