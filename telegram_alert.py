@@ -195,9 +195,17 @@ def is_wildcard_keyword(keyword: str) -> bool:
     return keyword.strip().startswith("*")
 
 
+def is_exact_keyword(keyword: str) -> bool:
+    s = keyword.strip()
+    return len(s) >= 2 and s[0] in ('"', "“") and s[-1] in ('"', "”")
+
+
 def keyword_matches(keyword: str, norm_text: str) -> bool:
     if is_wildcard_keyword(keyword):
         return bool(norm_text)
+    if is_exact_keyword(keyword):
+        inner = normalize_for_matching(keyword.strip()[1:-1])
+        return bool(inner) and bool(re.search(rf"(?<!\w){re.escape(inner)}", norm_text))
     tokens = normalize_for_matching(keyword).split()
     return bool(tokens) and all(token in norm_text for token in tokens)
 
@@ -513,7 +521,7 @@ def parse_add_args(arg: str) -> tuple[str, list[str], list[str | int], float | N
         return "", [], [], None, None, "Usage: `/add <keyword> [-<excl>...] [ch:<chat>] [min:<price>] [max:<price>]`"
 
     segments = re.split(r"\s+-", remaining)
-    keyword = normalize_text(segments[0])
+    keyword = normalize_text(segments[0]).replace("“", '"').replace("”", '"')
     if not keyword:
         return "", [], [], None, None, "Usage: `/add <keyword> [-<excl>...] [ch:<chat>] [min:<price>] [max:<price>]`"
 
