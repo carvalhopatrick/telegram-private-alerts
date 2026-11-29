@@ -4,6 +4,7 @@ import json
 import os
 import re
 import unicodedata
+import urllib.request
 from pathlib import Path
 from dotenv import load_dotenv
 from telethon import TelegramClient, events
@@ -21,6 +22,8 @@ API_ID = int(os.environ["TG_API_ID"])
 API_HASH = os.environ["TG_API_HASH"]
 SESSION_NAME = os.environ["TG_SESSION_NAME"]
 BOT_TOKEN = os.environ.get("TG_BOT_TOKEN")
+HEALTHCHECK_URL = (os.environ.get("HEALTHCHECK_URL") or "").strip() or None
+HEALTHCHECK_INTERVAL = max(10, int(os.environ.get("HEALTHCHECK_INTERVAL", "60")))
 
 def strip_jsonc_comments(text: str) -> str:
     pattern = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
@@ -787,6 +790,24 @@ async def on_command(event: events.NewMessage.Event) -> None:
         asyncio.create_task(run_background_sync(notify=True))
 
 
+def _send_heartbeat(url: str) -> None:
+    with urllib.request.urlopen(url, timeout=10) as resp:
+        resp.read()
+
+
+async def heartbeat_loop() -> None:
+    if not HEALTHCHECK_URL:
+        return
+    while True:
+        connected = client.is_connected() and (bot_client is None or bot_client.is_connected())
+        if connected:
+            try:
+                await asyncio.to_thread(_send_heartbeat, HEALTHCHECK_URL)
+            except Exception as exc:
+                print(f"[heartbeat] Ping failed: {exc}")
+        await asyncio.sleep(HEALTHCHECK_INTERVAL)
+
+
 async def main() -> None:
     await client.start()
     register_source_handler()
@@ -801,6 +822,8 @@ async def main() -> None:
     if HISTORICAL_ALARM.get("enabled"):
         asyncio.create_task(run_background_sync(notify=False))
 
+    heartbeat_task = asyncio.create_task(heartbeat_loop()) if HEALTHCHECK_URL else None
+
     print("Promo monitor running...")
     try:
         if bot_client:
@@ -811,6 +834,8 @@ async def main() -> None:
         else:
             await client.run_until_disconnected()
     finally:
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
         if _history_store is not None:
             _history_store.close()
         if bot_client:
