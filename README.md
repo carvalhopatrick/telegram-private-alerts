@@ -4,10 +4,13 @@ A lightweight [Telethon](https://docs.telethon.dev/) userbot that monitors Teleg
 
 ## Features
 
-- **Flexible keyword matching:** Case-insensitive, diacritic-insensitive, and order-independent token matching (e.g. `"monitor oled"` matches `"Monitor Samsung OLED"`, and `"eletrica"` matches `"elétrica"`). Wrap a keyword in double quotes (e.g. `/add "galaxy s"`) for exact-phrase matching, or use `*` (`*:label`) wildcards to match any message when combined with channel/price/exclusion rules.
+- **Flexible keyword matching:** Case-insensitive, diacritic-insensitive, and order-independent token matching. Wrap a keyword in double quotes (e.g. `/add "galaxy s"`) for exact-phrase order matching, or use `*` (`*:label`) wildcards to match any message when combined with channel/price/exclusion rules.
 - **Two-level exclusions:** Global `exclude_keywords` plus optional per-keyword exclusion lists.
 - **Rich alert formatting:** Includes matched keywords, source chat title, direct link to the original message (`t.me/...`), message snippet, and extracted URLs.
 - **Live config via Telegram:** Manage keywords, exclusions, and watched chats directly from your alert chat using slash commands—changes persist to `config.jsonc`.
+- **Historical Alarm:** Automatically flags unusually low prices—even for products not in your keyword list—by extracting cash `R$` prices (ignoring installments, coupons, and shipping) and comparing against similar past deals in a local SQLite cache (`history_cache.db`). Fires when a deal drops below the lookback-window low (default `60` days) by at least `drop_percent` (default `15%`), meets `min_price` (default `R$ 500`) and `min_samples` (default `2`), and isn't on the 6-hour per-product cooldown.
+- **History cache & backfill:** New deals from watched chats are indexed into `history_cache.db` automatically (while `test_chats` are never stored). Run `/hist sync` (admin only) to backfill or catch up chats to `db_retention_days` (default `180` days) and prune older entries.
+- **Historical price search (`/search`):** Query `history_cache.db` on demand with token or exact `"phrase"` matching, `-exclusions`, `min:`/`max:` price bounds, custom `days:` windows, and `top:N` results (default `3`, deduplicating cross-posts within 24h) along with total matches and median price.
 
 ## Setup
 
@@ -26,7 +29,7 @@ A lightweight [Telethon](https://docs.telethon.dev/) userbot that monitors Teleg
    HEALTHCHECK_URL=https://hc-ping.com/your-uuid
    HEALTHCHECK_INTERVAL=60
    ```
-   (`TG_BOT_TOKEN` is optional but recommended so alerts are sent by a separate bot and trigger push notifications. Make sure to add the bot to your `alert_chat_id` group or start a DM with it. `HEALTHCHECK_URL` is optional for dead-man's-switch uptime monitoring via Healthchecks.io.)
+   (`TG_BOT_TOKEN` is optional but recommended so alerts are sent by a separate bot, instead of your own user, and thus correctly trigger push notifications. Make sure to add the bot to your `alert_chat_id` group or start a DM with it. `HEALTHCHECK_URL` is optional for dead-man's-switch uptime monitoring via Healthchecks.io.)
 
 3. **Create `config.jsonc`:**
    Copy `config.jsonc.example` to `config.jsonc` and edit your watched chats, destination `alert_chat_id`, and keywords.
