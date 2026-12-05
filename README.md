@@ -54,7 +54,7 @@ Send these commands in your configured `alert_chat_id`:
 | `/add_exclusion <keyword>` | Add a global exclusion |
 | `/remove <keyword>` | Remove a keyword |
 | `/remove_exclusion <keyword>` | Remove a global exclusion |
-| `/add_chat <chat ID>` | Add a watched chat (username or numeric ID) |
+| `/add_chat <chat ID> [--exclusive]` | Add a watched chat (username or numeric ID); `--exclusive` limits it to keywords with `ch:` |
 | `/remove_chat <chat ID>` | Remove a watched chat |
 | `/hist` | Show Historical Alarm status & SQLite cache stats |
 | `/hist on` / `/hist off` | Enable or disable Historical Alarm |

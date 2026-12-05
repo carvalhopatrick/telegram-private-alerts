@@ -37,6 +37,9 @@ with CONFIG_PATH.open("r", encoding="utf-8") as f:
 # Target chats: usernames (without @) or numeric IDs (e.g., -1001234567890)
 SOURCE_CHATS: list[str | int] = _config.get("source_chats", [])
 
+# Exclusive chats: only match keywords that explicitly list the chat in ch: (channels)
+EXCLUSIVE_CHATS: list[str | int] = _config.get("exclusive_chats", [])
+
 # Test chats: monitored for alerts & Historical Alarm, but never saved to history_cache.db
 TEST_CHATS: list[str | int] = _config.get("test_chats", [])
 
@@ -82,6 +85,7 @@ def get_history_engine() -> HistoricalAlarmEngine:
 def save_config() -> None:
     data = {
         "source_chats": SOURCE_CHATS,
+        "exclusive_chats": EXCLUSIVE_CHATS,
         "test_chats": TEST_CHATS,
         "alert_chat_id": ALERT_CHAT_ID,
         "admin_username": ADMIN_USERNAME,
@@ -239,10 +243,13 @@ def matches_filters(
     if any(normalize_for_matching(bad) in norm for bad in EXCLUDE_KEYWORDS):
         return False, []
 
+    is_exclusive_chat = bool(EXCLUSIVE_CHATS) and channel_matches_rule(EXCLUSIVE_CHATS, chat_id, chat_usernames)
     prices: list[float] | None = None
     matched: list[str] = []
     for kw, raw_rule in INCLUDE_KEYWORDS.items():
         rule = parse_keyword_rule(raw_rule)
+        if is_exclusive_chat and not rule["channels"]:
+            continue
         if not channel_matches_rule(rule["channels"], chat_id, chat_usernames):
             continue
         if not keyword_matches(kw, norm):
@@ -284,6 +291,25 @@ def parse_chat_ref(raw: str) -> str | int | None:
     if re.fullmatch(r"-?\d+", cleaned):
         return int(cleaned)
     return cleaned.lstrip("@")
+
+
+def parse_add_chat_args(arg: str) -> tuple[str | int | None, bool, str | None]:
+    tokens = arg.split()
+    exclusive = False
+    chat_tokens: list[str] = []
+    for token in tokens:
+        if token.lower() == "--exclusive":
+            exclusive = True
+        elif token.startswith("--"):
+            return None, False, f"Unknown option `{token}`. Usage: `/add_chat <chat ID> [--exclusive]`"
+        else:
+            chat_tokens.append(token)
+    if len(chat_tokens) != 1:
+        return None, False, "Usage: `/add_chat <chat ID> [--exclusive]`"
+    chat_ref = parse_chat_ref(chat_tokens[0])
+    if chat_ref is None:
+        return None, False, "Usage: `/add_chat <chat ID> [--exclusive]`"
+    return chat_ref, exclusive, None
 
 
 def find_case_insensitive_key(mapping: dict[str, list[str]], target: str) -> str | None:
@@ -341,7 +367,10 @@ def format_keyword_rule(kw: str, raw_rule: list[str] | dict) -> str:
 
 def format_config_list() -> str:
     if SOURCE_CHATS:
-        chats_lines = "\n".join(f"- `{c}`" for c in SOURCE_CHATS)
+        chats_lines = "\n".join(
+            f"- `{c}` (exclusive)" if find_chat_entry(EXCLUSIVE_CHATS, c) is not None else f"- `{c}`"
+            for c in SOURCE_CHATS
+        )
     else:
         chats_lines = "- (none)"
 
@@ -372,7 +401,7 @@ HELP_TEXT = (
     "- `/add_exclusion <keyword>` — Add global exclusion\n"
     "- `/remove <keyword>` — Remove keyword\n"
     "- `/remove_exclusion <keyword>` — Remove global exclusion\n"
-    "- `/add_chat <chat ID>` — Add watched chat (username or numeric ID)\n"
+    "- `/add_chat <chat ID> [--exclusive]` — Add watched chat (username or numeric ID; `--exclusive` only matches keywords with `ch:`)\n"
     "- `/remove_chat <chat ID>` — Remove watched chat\n"
     "- `/hist` — Show Historical Alarm status & cache stats\n"
     "- `/hist on` | `/hist off` — Enable or disable Historical Alarm\n"
@@ -820,14 +849,28 @@ def handle_command(raw_text: str, sender_username: str | None = None) -> tuple[s
         return f"Removed global exclusion `{existing}`.", False, False
 
     if cmd == "/add_chat":
-        chat_ref = parse_chat_ref(arg)
-        if chat_ref is None:
-            return "Usage: `/add_chat <chat ID>`", False, False
-        if find_chat_entry(SOURCE_CHATS, chat_ref) is not None:
-            return f"Chat `{chat_ref}` is already watched.", False, False
+        chat_ref, exclusive, err = parse_add_chat_args(arg)
+        if err or chat_ref is None:
+            return err or "Usage: `/add_chat <chat ID> [--exclusive]`", False, False
+        existing = find_chat_entry(SOURCE_CHATS, chat_ref)
+        if existing is not None:
+            existing_excl = find_chat_entry(EXCLUSIVE_CHATS, existing)
+            if exclusive and existing_excl is None:
+                EXCLUSIVE_CHATS.append(existing)
+                save_config()
+                return f"Updated watched chat `{existing}` (exclusive).", False, False
+            if not exclusive and existing_excl is not None:
+                EXCLUSIVE_CHATS.remove(existing_excl)
+                save_config()
+                return f"Updated watched chat `{existing}` (no longer exclusive).", False, False
+            suffix = " (exclusive)" if existing_excl is not None else ""
+            return f"Chat `{existing}` is already watched{suffix}.", False, False
         SOURCE_CHATS.append(chat_ref)
+        if exclusive and find_chat_entry(EXCLUSIVE_CHATS, chat_ref) is None:
+            EXCLUSIVE_CHATS.append(chat_ref)
         save_config()
-        return f"Added watched chat `{chat_ref}`.", True, False
+        suffix = " (exclusive)" if exclusive else ""
+        return f"Added watched chat `{chat_ref}`{suffix}.", True, False
 
     if cmd == "/remove_chat":
         chat_ref = parse_chat_ref(arg)
@@ -837,6 +880,9 @@ def handle_command(raw_text: str, sender_username: str | None = None) -> tuple[s
         if existing is None:
             return f"Watched chat `{chat_ref}` not found.", False, False
         SOURCE_CHATS.remove(existing)
+        existing_excl = find_chat_entry(EXCLUSIVE_CHATS, existing)
+        if existing_excl is not None:
+            EXCLUSIVE_CHATS.remove(existing_excl)
         save_config()
         return f"Removed watched chat `{existing}`.", True, False
 

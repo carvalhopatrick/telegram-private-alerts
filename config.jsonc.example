@@ -6,6 +6,9 @@
     -123456
   ],
 
+  // Exclusive chats: watched chats that only match keywords explicitly listing them in `channels` (`ch:`)
+  "exclusive_chats": [],
+
   // Test chats: monitored for alerts & Historical Alarm, but never saved to history_cache.db
   "test_chats": [],
 
