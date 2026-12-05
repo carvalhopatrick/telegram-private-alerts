@@ -15,19 +15,21 @@
   // Your Telegram username (without @) allowed to run protected commands like /hist sync
   "admin_username": "your_username",
 
-  // Keywords to monitor, mapped to filter rules (excludes, optional exclusive channels, and R$ price bounds)
+  // Keywords to monitor, mapped to filter rules (excludes, optional exclusive channels, R$ price bounds, and @mention users)
   "include_keywords": {
     "gaming laptop": {
       "excludes": ["rtx 3050"],
       "channels": ["chat1"],
       "min_price": 2500.0,
-      "max_price": 6000.0
+      "max_price": 6000.0,
+      "users": ["alice", "bob"]
     },
     "7800x3d": {
       "excludes": [],
       "channels": [],
       "min_price": null,
-      "max_price": null
+      "max_price": null,
+      "users": []
     }
   },
 

@@ -128,12 +128,22 @@ def parse_keyword_rule(rule: list[str] | dict) -> dict:
             "channels": [],
             "min_price": None,
             "max_price": None,
+            "users": [],
         }
+    raw_users = rule.get("users", [])
+    users: list[str] = []
+    if isinstance(raw_users, list):
+        for raw_u in raw_users:
+            if isinstance(raw_u, str):
+                u = raw_u.strip().lstrip("@")
+                if u and find_case_insensitive_item(users, u) is None:
+                    users.append(u)
     return {
         "excludes": list(rule.get("excludes", [])),
         "channels": list(rule.get("channels", [])),
         "min_price": rule.get("min_price"),
         "max_price": rule.get("max_price"),
+        "users": users,
     }
 
 
@@ -142,7 +152,8 @@ def serialize_keyword_rule(rule: dict) -> list[str] | dict:
     channels = rule.get("channels", [])
     min_price = rule.get("min_price")
     max_price = rule.get("max_price")
-    if not channels and min_price is None and max_price is None:
+    users = rule.get("users", [])
+    if not channels and min_price is None and max_price is None and not users:
         return excludes
     data: dict = {}
     if excludes:
@@ -153,6 +164,8 @@ def serialize_keyword_rule(rule: dict) -> list[str] | dict:
         data["min_price"] = min_price
     if max_price is not None:
         data["max_price"] = max_price
+    if users:
+        data["users"] = users
     return data
 
 
@@ -318,6 +331,9 @@ def format_keyword_rule(kw: str, raw_rule: list[str] | dict) -> str:
             details.append(f"min: `{format_price(rule['min_price'])}`")
         else:
             details.append(f"max: `{format_price(rule['max_price'])}`")
+    if rule["users"]:
+        users_str = ", ".join(f"`@{u}`" for u in rule["users"])
+        details.append(f"users: {users_str}")
     if details:
         return f"- `{kw}` ({' | '.join(details)})"
     return f"- `{kw}`"
@@ -352,7 +368,7 @@ def format_config_list() -> str:
 HELP_TEXT = (
     "**Available commands:**\n"
     "- `/list` — List keywords, exclusions, and watched chats\n"
-    "- `/add <keyword> [-<excl>...] [ch:<chat> | @<chat>] [min:<price>] [max:<price>]` — Add or update keyword\n"
+    "- `/add <keyword> [-<excl>...] [ch:<chat> | @<chat>] [min:<price>] [max:<price>] [user|users|u:<user,...>]` — Add or update keyword\n"
     "- `/add_exclusion <keyword>` — Add global exclusion\n"
     "- `/remove <keyword>` — Remove keyword\n"
     "- `/remove_exclusion <keyword>` — Remove global exclusion\n"
@@ -600,19 +616,50 @@ def parse_price_arg(raw: str) -> float | None:
     return value if value >= 0 else None
 
 
-def parse_add_args(arg: str) -> tuple[str, list[str], list[str | int], float | None, float | None, str | None]:
-    """Parse /add arguments into (keyword, exclusions, channels, min_price, max_price, error)."""
+def parse_users_arg(raw: str) -> list[str] | None:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    users: list[str] = []
+    for part in cleaned.split(","):
+        username = part.strip().lstrip("@")
+        if not username or not re.fullmatch(r"[A-Za-z0-9_]+", username):
+            return None
+        if find_case_insensitive_item(users, username) is None:
+            users.append(username)
+    return users or None
+
+
+def collect_mention_users(matched_keywords: list[str]) -> list[str]:
+    users: list[str] = []
+    for kw in matched_keywords:
+        raw_rule = INCLUDE_KEYWORDS.get(kw)
+        if raw_rule is None:
+            continue
+        rule = parse_keyword_rule(raw_rule)
+        for user in rule["users"]:
+            if find_case_insensitive_item(users, user) is None:
+                users.append(user)
+    return users
+
+
+def parse_add_args(arg: str) -> tuple[str, list[str], list[str | int], float | None, float | None, list[str], str | None]:
+    """Parse /add arguments into (keyword, exclusions, channels, min_price, max_price, users, error)."""
     channels: list[str | int] = []
     min_price: float | None = None
     max_price: float | None = None
+    users: list[str] = []
     remaining_tokens: list[str] = []
 
-    for token in arg.split():
+    tokens = arg.split()
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
         lower = token.lower()
         if lower.startswith("ch:"):
             chat_ref = parse_chat_ref(token[3:])
             if chat_ref is None:
-                return "", [], [], None, None, f"Invalid channel filter `{token}`."
+                return "", [], [], None, None, [], f"Invalid channel filter `{token}`."
             if find_chat_entry(channels, chat_ref) is None:
                 channels.append(chat_ref)
         elif token.startswith("@") and len(token) > 1:
@@ -622,27 +669,40 @@ def parse_add_args(arg: str) -> tuple[str, list[str], list[str | int], float | N
         elif lower.startswith("min:"):
             val = parse_price_arg(token[4:])
             if val is None:
-                return "", [], [], None, None, f"Invalid min price `{token}`."
+                return "", [], [], None, None, [], f"Invalid min price `{token}`."
             min_price = val
         elif lower.startswith("max:"):
             val = parse_price_arg(token[4:])
             if val is None:
-                return "", [], [], None, None, f"Invalid max price `{token}`."
+                return "", [], [], None, None, [], f"Invalid max price `{token}`."
             max_price = val
+        elif lower.startswith(("users:", "user:", "u:")):
+            prefix_len = 6 if lower.startswith("users:") else (5 if lower.startswith("user:") else 2)
+            raw_users = token[prefix_len:]
+            while raw_users.endswith(",") and i + 1 < len(tokens):
+                i += 1
+                raw_users += tokens[i]
+            parsed_users = parse_users_arg(raw_users)
+            if not parsed_users:
+                return "", [], [], None, None, [], f"Invalid user filter `{token}`."
+            for user in parsed_users:
+                if find_case_insensitive_item(users, user) is None:
+                    users.append(user)
         else:
             remaining_tokens.append(token)
+        i += 1
 
     if min_price is not None and max_price is not None and min_price > max_price:
-        return "", [], [], None, None, "Min price cannot be greater than max price."
+        return "", [], [], None, None, [], "Min price cannot be greater than max price."
 
     remaining = " ".join(remaining_tokens).strip()
     if not remaining or remaining.startswith("-"):
-        return "", [], [], None, None, "Usage: `/add <keyword> [-<excl>...] [ch:<chat>] [min:<price>] [max:<price>]`"
+        return "", [], [], None, None, [], "Usage: `/add <keyword> [-<excl>...] [ch:<chat>] [min:<price>] [max:<price>] [user|users|u:<user,...>]`"
 
     segments = re.split(r"\s+-", remaining)
     keyword = normalize_text(segments[0]).replace("“", '"').replace("”", '"')
     if not keyword:
-        return "", [], [], None, None, "Usage: `/add <keyword> [-<excl>...] [ch:<chat>] [min:<price>] [max:<price>]`"
+        return "", [], [], None, None, [], "Usage: `/add <keyword> [-<excl>...] [ch:<chat>] [min:<price>] [max:<price>] [user|users|u:<user,...>]`"
 
     unique_exclusions: list[str] = []
     for raw_excl in segments[1:]:
@@ -650,7 +710,7 @@ def parse_add_args(arg: str) -> tuple[str, list[str], list[str | int], float | N
         if excl and find_case_insensitive_item(unique_exclusions, excl) is None:
             unique_exclusions.append(excl)
 
-    return keyword, unique_exclusions, channels, min_price, max_price, None
+    return keyword, unique_exclusions, channels, min_price, max_price, users, None
 
 
 def handle_command(raw_text: str, sender_username: str | None = None) -> tuple[str | None, bool, bool]:
@@ -678,8 +738,8 @@ def handle_command(raw_text: str, sender_username: str | None = None) -> tuple[s
 
     if cmd == "/add":
         if not arg:
-            return "Usage: `/add <keyword> [-<excl>...] [ch:<chat>] [min:<price>] [max:<price>]`", False, False
-        keyword, exclusions, channels, min_price, max_price, err = parse_add_args(arg)
+            return "Usage: `/add <keyword> [-<excl>...] [ch:<chat>] [min:<price>] [max:<price>] [user|users|u:<user,...>]`", False, False
+        keyword, exclusions, channels, min_price, max_price, users, err = parse_add_args(arg)
         if err:
             return err, False, False
 
@@ -701,6 +761,10 @@ def handle_command(raw_text: str, sender_username: str | None = None) -> tuple[s
             if max_price is not None and rule["max_price"] != max_price:
                 rule["max_price"] = max_price
                 changed = True
+            for user in users:
+                if find_case_insensitive_item(rule["users"], user) is None:
+                    rule["users"].append(user)
+                    changed = True
             if rule["min_price"] is not None and rule["max_price"] is not None and rule["min_price"] > rule["max_price"]:
                 return "Min price cannot be greater than max price.", False, False
             if not changed:
@@ -714,6 +778,7 @@ def handle_command(raw_text: str, sender_username: str | None = None) -> tuple[s
             "channels": channels,
             "min_price": min_price,
             "max_price": max_price,
+            "users": users,
         }
         INCLUDE_KEYWORDS[keyword] = serialize_keyword_rule(rule)
         save_config()
@@ -846,8 +911,11 @@ async def on_new_message(event: events.NewMessage.Event) -> None:
     if ok:
         price = extract_primary_price(text)
         price_str = f" {format_price(price)}" if price is not None else ""
+        mentions = collect_mention_users(matched)
+        mentions_line = f"{' '.join(f'@{u}' for u in mentions)}\n\n" if mentions else ""
         alert_msg = (
             f"**PM:** {', '.join(matched)}{price_str}\n\n"
+            f"{mentions_line}"
             f"**SOURCE:**\n{source_line}\n\n"
             f"**TEXT:**\n{snippet}\n\n"
         )

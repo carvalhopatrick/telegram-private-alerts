@@ -6,7 +6,7 @@ A lightweight [Telethon](https://docs.telethon.dev/) userbot that monitors Teleg
 
 - **Flexible keyword matching:** Case-insensitive, diacritic-insensitive, and order-independent token matching. Wrap a keyword in double quotes (e.g. `/add "galaxy s"`) for exact-phrase order matching, or use `*` (`*:label`) wildcards to match any message when combined with channel/price/exclusion rules.
 - **Two-level exclusions:** Global `exclude_keywords` plus optional per-keyword exclusion lists.
-- **Rich alert formatting:** Includes matched keywords, source chat title, direct link to the original message (`t.me/...`), message snippet, and extracted URLs.
+- **Rich alert formatting:** Includes matched keywords, optional per-keyword `@user` mentions, source chat title, direct link to the original message (`t.me/...`), message snippet, and extracted URLs.
 - **Live config via Telegram:** Manage keywords, exclusions, and watched chats directly from your alert chat using slash commands—changes persist to `config.jsonc`.
 - **Historical Alarm:** Automatically flags unusually low prices—even for products not in your keyword list—by extracting cash `R$` prices (ignoring installments, coupons, and shipping) and comparing against similar past deals in a local SQLite cache (`history_cache.db`). Fires when a deal drops below the lookback-window low (default `60` days) by at least `drop_percent` (default `15%`), meets `min_price` (default `R$ 500`) and `min_samples` (default `2`), and isn't on the 6-hour per-product cooldown.
 - **History cache & backfill:** New deals from watched chats are indexed into `history_cache.db` automatically (while `test_chats` are never stored). Run `/hist sync` (admin only) to backfill or catch up chats to `db_retention_days` (default `180` days) and prune older entries.
@@ -50,7 +50,7 @@ Send these commands in your configured `alert_chat_id`:
 | Command | Description |
 | --- | --- |
 | `/list` | List watched chats, keywords, and exclusions |
-| `/add <keyword> -<excl> ch:<chat> min:<price> max:<price>` | Add/update keyword with optional exclusions, channel filter, and `R$` price bounds |
+| `/add <keyword> -<excl> ch:<chat> min:<price> max:<price> user\|users\|u:<user,...>` | Add/update keyword with optional exclusions, channel filter, `R$` price bounds, and `@mention` user list |
 | `/add_exclusion <keyword>` | Add a global exclusion |
 | `/remove <keyword>` | Remove a keyword |
 | `/remove_exclusion <keyword>` | Remove a global exclusion |
